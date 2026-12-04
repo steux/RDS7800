@@ -22,18 +22,20 @@ char *dllp;             // current DLL pointer
 char view;              // view being built
 char vbase;             // display list index base: buffer * 28 + view * 14
 char dli_idx;           // DLI counter (reset at VBLANK)
-char cb_base;           // CHARBASE of the tileset
+char cb_base;           // CHARBASE of the current track's character set
+char first_dli;         // $80: the first zone of the view being listed needs a DLI
 
 ramchip char dlend[56];
 ramchip char dll0[132], dll1[132];
 ramchip char hud0[20], hud1[20];
-ramchip char dli_cb[4];
-ramchip char next_cb[4];
+ramchip char dli_cb[6];
+ramchip char next_cb[6];
 ramchip char obj_xl[24], obj_xh[24], obj_yl[24], obj_yh[24], obj_lo[24], obj_hi[24], obj_hdr[24], obj_h[24];
 char obj_n, obj_i;
 ramchip short cam_x[2], cam_y[2];
 ramchip char vfine[2], vnz[2];
 ramchip char map_hi;    // high byte of the current track map
+ramchip char coll_hi;   // high byte of the current collision map
 ramchip char tv_pal;    // 0 = NTSC, 1 = PAL
 
 // Sprite parameters (zero page, read by engine.asm)
@@ -90,7 +92,7 @@ void detect_tv()
 // Zero page work variables shared with engine.asm
 char sp_xl, sp_yl, sp_fine, sp_nz, sp_d, sp_z, sp_page;
 char bg_lo, bg_hi, bg_hpos;
-char mtmp, dll_y, dll_k, ttype;
+char mtmp, dll_y, dll_k, ttype, theight;
 short qx, qy;           // query position for terrain_asm
 char *mptr;
 
@@ -157,7 +159,14 @@ void build_dll()
         sp_fine = vfine[X];
         sp_nz = vnz[X];
         vbase = 0;
-        if (v) vbase = 14;
+        first_dli = 0;
+        if (v) {
+            // back to the track's character set after the status bar
+            vbase = 14;
+            first_dli = 0x80;
+            X = dll_k++;
+            next_cb[X] = cb_base;
+        }
         if (buffer) vbase += 28;
         asm("JSR dll_view_asm", 3);
         if (v == 0) {
@@ -165,7 +174,7 @@ void build_dll()
             dll_dl = hud_dl0;
             dll_entry();
             X = dll_k++;
-            next_cb[X] = cb_base;
+            next_cb[X] = tiles0 >> 8;   // status bar font
             dll_flags = 0x07;
             dll_dl = hud_dl1;
             dll_entry();
@@ -211,6 +220,8 @@ void flip()
     dli_cb[1] = next_cb[1];
     dli_cb[2] = next_cb[2];
     dli_cb[3] = next_cb[3];
+    dli_cb[4] = next_cb[4];
+    dli_cb[5] = next_cb[5];
     dli_idx = 0;
     *CHARBASE = cb_base;
     buffer ^= 1;
@@ -241,9 +252,15 @@ void display_init()
     dli_cb[1] = 0;
     dli_cb[2] = 0;
     dli_cb[3] = 0;
+    dli_cb[4] = 0;
+    dli_cb[5] = 0;
 }
 
 void display_on()
 {
+    // start the display at the top of a frame, so that the DLI sequence is in step
+    while (*MSTAT & 0x80);
+    while (!(*MSTAT & 0x80));
+    dli_idx = 0;
     *CTRL = 0x50;   // DMA on, 2-byte characters, 160A, background color border
 }

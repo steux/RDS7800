@@ -163,7 +163,7 @@ bg_loop_asm SUBROUTINE
     rts
 
 ; ---------------------------------------------------------------------------------------------
-; terrain_asm : terrain type at (qx, qy) -> ttype. Outside the 512x512 map = solid.
+; terrain_asm : collision map at (qx, qy) -> ttype, theight (pixels). Outside the map = solid.
 terrain_asm SUBROUTINE
     lda qx+1
     cmp #2
@@ -194,18 +194,24 @@ terrain_asm SUBROUTINE
     lsr
     lsr
     clc
-    adc map_hi
+    adc coll_hi
     sta mptr+1
     ldy #0
     lda (mptr),y
-    lsr
     tax
-    lda tile_type,x
+    and #15
     sta ttype
+    txa
+    lsr
+    lsr
+    and #$3c
+    sta theight
     rts
 .solid
-    lda #8                  ; T_SOLID
+    lda #4                  ; T_SOLID
     sta ttype
+    lda #30
+    sta theight
     rts
 
 ; ---------------------------------------------------------------------------------------------
@@ -223,6 +229,7 @@ dll_view_asm SUBROUTINE
     lda #$47
     sec
     sbc sp_fine
+    ora first_dli
     jmp .write
 .notfirst
     cmp #13
