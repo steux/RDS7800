@@ -23,16 +23,14 @@ const char POKEY = 1;           // POKEY declared in the cart header (at $450 wi
 #include "sfx.h"
 
 #include "gen/tile_slots.h"
-// Background tileset (bank #6 at $4000, always visible to Maria)
+// Status bar font (bank #6 at $4000, always visible to Maria)
 #include "gen/tiles.c"
 // Sprites (16-line holey DMA blocks, fixed bank at $C000)
 #include "gen/sprites.c"
 // Motion tables (bank #6 at $4000)
 #include "gen/tables.c"
-bank7 {
-#include "gen/tile_types.c"
-}
-// Tracks (maps in switchable banks, tables in the fixed bank)
+// Tracks (character set, screen map and collision map of each track in its own bank,
+// tables in the fixed bank)
 #include "gen/tracks.c"
 
 char frame;
@@ -184,6 +182,7 @@ void hud_update()
 {
     char i;
     if (game_mode == MODE_DEMO) {
+        if (frame & 6) return;      // the title text changes rarely: refresh it 4 times a second
         hudp = hud0;
         for (i = 0; i != 20; i++) {
             Y = i;
@@ -207,7 +206,7 @@ void hud_update()
         hud_char(G_SPACE);
         return;
     }
-    if (frame & 1) {
+    if (frame & 2) {
         hudp = hud1;
         hud_player(cam_car[X = 1]);
     } else {
@@ -258,6 +257,8 @@ void update_camera(char v)
     cam_x[X] = s;
     Y = c;
     s = car_y[Y] - 60;
+    yl = car_alt[Y] >> 2;
+    s -= yl;
     yh = s >> 8;
     yl = s;
     if (yh >= 0x80) s = 0;
@@ -328,6 +329,8 @@ void build_objects()
         if (f != I_CRATE && item_hide[X] && (frame & 1)) continue;
         sp_x = item_x[X];
         sp_y = item_y[X];
+        d = item_h[X];
+        sp_y -= d;
         sp_lo = item_gfx + ((f - 1) << 1);
         if (f == I_MINE && (frame & 8)) sp_lo = item_gfx + 2;
         sp_hi = item_gfx >> 8;
@@ -337,9 +340,11 @@ void build_objects()
     // shadows of flying cars
     for (i = 0; i != NCARS; i++) {
         X = i;
-        if (!car_z[X] || car_state[X] != ST_RUN) continue;
+        if (!car_air[X] || car_state[X] != ST_RUN) continue;
         sp_x = car_x[X] - 6;
         sp_y = car_y[X] - 8;
+        f = car_gnd[X];
+        sp_y -= f;
         sp_lo = shadow_gfx;
         sp_hi = shadow_gfx >> 8;
         sp_hdr = (0 << 5) | 29;
@@ -355,7 +360,7 @@ void build_objects()
         if (car_damage[X] >= 7 && (frame & 2)) continue;     // about to blow up: blink
         sp_x = car_x[X] - 6;
         sp_y = car_y[X] - 8;
-        f = car_z[X] >> 2;      // altitude (char temp: avoid mixed char / short expressions)
+        f = car_alt[X] >> 2;    // altitude (char temp: avoid mixed char / short expressions)
         sp_y -= f;
         d = car_dir[X];
         sp_lo = car_gfx + car_frame_ofs[Y = d];
@@ -369,6 +374,8 @@ void build_objects()
         if (!mis_life[X]) continue;
         sp_x = mis_x[X] - 4;
         sp_y = mis_y[X] - 8;
+        f = mis_alt[X];
+        sp_y -= f;
         d = mis_dir[X];
         sp_lo = missile_gfx + missile_frame_ofs[Y = d];
         sp_hi = missile_gfx >> 8;
@@ -430,8 +437,7 @@ void terrain_at_item()
     qy = item_y[X] + 8;
     terrain_at();
     X = i;
-    item_level[X] = 0;
-    if (ttype == T_HIGH || ttype == T_BRIDGE) item_level[X] = 1;
+    item_h[X] = theight;        // crates on bridges sit on the deck
     item_hide[X] = 0;
 }
 
@@ -443,10 +449,14 @@ void race_init()
     *ROM_SELECT = track_bank[X] - 1;
     p = track_maps[X];
     map_hi = p >> 8;
+    p = track_colls[X];
+    coll_hi = p >> 8;
+    p = track_chars[X];
+    cb_base = p >> 8;
     nb_wp = track_nbwp[X];
     wpx_ptr = track_wpx[X];
     wpy_ptr = track_wpy[X];
-    wpl_ptr = track_wpl[X];
+    wph_ptr = track_wph[X];
     race_laps = laps_option;
     finish_count = 0;
     p = track_gx[X];
@@ -464,9 +474,10 @@ void race_init()
         car_yf[X] = 0;
         car_dir[X] = track_sdir[Y = track];
         car_speed[X] = 0;
-        car_level[X] = 0;
-        car_ramp[X] = 0;
-        car_z[X] = 0;
+        car_alt[X] = 0;
+        car_gnd[X] = 0;
+        car_t[X] = T_ROAD;
+        car_air[X] = 0;
         car_vz[X] = 0;
         car_state[X] = ST_RUN;
         car_damage[X] = 0;
@@ -572,9 +583,9 @@ void race_logic()
         X = cid;
         if (car_ai[X] && car_state[X] == ST_RUN && ((cid ^ frame) & 1)) ai_drive();
         move_car();
-        progress();
+        if ((cid ^ frame) & 1) progress();
     }
-    car_bumps();
+    if (frame & 1) car_bumps();
     update_items();
     update_missiles();
     update_fx();
@@ -622,7 +633,7 @@ void sounds()
 
 void render()
 {
-    sort_cars();
+    if (!(frame & 1)) sort_cars();
     build_objects();
     for (view = 0; view != 2; view++) {
         update_camera(view);
@@ -715,7 +726,7 @@ void main()
                 }
             }
         }
-        hud_update();
+        if (!(frame & 1)) hud_update();
         render();
         flip();
         sounds();

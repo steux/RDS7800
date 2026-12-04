@@ -3,7 +3,8 @@
 
     World coordinates: x in fat 160A pixels (0..511), y in scanlines (0..511).
     Directions: 64 steps, 0 = east, 16 = south, 32 = west, 48 = north.
-    Levels: 0 = ground, 1 = raised road ("highline"). Ramps connect both levels.
+    Heights: the collision map gives the height of every tile (0..16 pixels: ground, middle and
+    high level, ramps in between). Cars climb ramps, fall off edges and are stopped by walls.
 */
 
 #define NCARS 4
@@ -30,9 +31,10 @@ ramchip short car_x[NCARS], car_y[NCARS];
 ramchip char car_xf[NCARS], car_yf[NCARS];
 ramchip char car_dir[NCARS];
 ramchip signed char car_speed[NCARS];
-ramchip char car_level[NCARS];
-ramchip char car_ramp[NCARS];
-ramchip char car_z[NCARS];
+ramchip char car_alt[NCARS];            // altitude in 1/4 pixels
+ramchip char car_air[NCARS];            // jumping or falling
+ramchip char car_gnd[NCARS];
+ramchip char car_t[NCARS];              // terrain type under the car            // height of the ground under the car (pixels)
 ramchip signed char car_vz[NCARS];
 ramchip char car_state[NCARS];
 ramchip char car_timer[NCARS];
@@ -51,8 +53,6 @@ ramchip char car_reverse[NCARS];
 ramchip char car_tries[NCARS];
 ramchip char car_rank[NCARS];
 ramchip char car_hidden[NCARS];
-ramchip short car_sx[NCARS], car_sy[NCARS];     // last safe position
-ramchip char car_slevel[NCARS];
 ramchip char car_finish_time[NCARS];             // seconds when finished
 ramchip char car_finish_min[NCARS];
 
@@ -62,7 +62,7 @@ char nxf, nyf;
 
 // Track data for the current race
 ramchip char nb_wp;
-char *wpx_ptr, *wpy_ptr, *wpl_ptr;
+char *wpx_ptr, *wpy_ptr, *wph_ptr;
 ramchip char race_laps;
 ramchip char finish_count;
 
@@ -74,7 +74,7 @@ ramchip char finish_count;
 #define I_CRATE 3
 ramchip char item_type[NITEMS];
 ramchip short item_x[NITEMS], item_y[NITEMS];
-ramchip char item_level[NITEMS];
+ramchip char item_h[NITEMS];        // height of the ground under the item (pixels)
 ramchip char item_timer[NITEMS];     // lifetime (oil, mines) or respawn delay (crates)
 ramchip char item_hide[NITEMS];      // crates: hidden while > 0
 ramchip char item_owner[NITEMS];
@@ -86,14 +86,30 @@ ramchip short mis_x[NMISSILES], mis_y[NMISSILES];
 ramchip char mis_xf[NMISSILES], mis_yf[NMISSILES];
 ramchip char mis_dir[NMISSILES];
 ramchip char mis_owner[NMISSILES];
+ramchip char mis_alt[NMISSILES];
 
 // ------------------------------------------------------------------ explosions / splashes
 #define NFX 4
 ramchip char fx_timer[NFX];
 ramchip short fx_x[NFX], fx_y[NFX];
 
-// Terrain type at (qx, qy) -> ttype. Outside the map counts as solid.
+// Collision map at (qx, qy) -> ttype, theight. Outside the map counts as solid.
 #define terrain_at() asm("JSR terrain_asm", 3)
+
+// Ground under something at altitude calt (pixels), from ttype / theight -> gnd, hid.
+// Bridges have a road under them: what is below the deck drives under it, hidden.
+char calt, gnd, hid;
+void eff_ground()
+{
+    gnd = theight;
+    hid = 0;
+    if (ttype == T_BRIDGE) {
+        if (calt + 6 < gnd) {
+            gnd = 0;            // on the road under the deck
+            hid = 1;
+        }
+    } else if (ttype == T_UNDER) hid = 1;
+}
 
 void add_fx()
 {
@@ -134,11 +150,13 @@ void respawn()
     }
     car_wp[X] = nwp;
     Y = wp;
-    a = wpl_ptr[Y];
-    car_level[X] = 0;
-    car_ramp[X] = 0;
-    if (a == 1) car_level[X] = 1;
-    if (a == 2) car_ramp[X] = 1;
+    a = wph_ptr[Y];
+    calt = a;
+    eff_ground();
+    X = cid;
+    car_alt[X] = gnd << 2;
+    car_gnd[X] = gnd;
+    car_hidden[X] = hid;
     Y = wp;
     dx = wpx_ptr[Y];
     dy = wpy_ptr[Y];
@@ -151,7 +169,7 @@ void respawn()
     X = cid;
     car_dir[X] = a >> 2;
     car_speed[X] = 0;
-    car_z[X] = 0;
+    car_air[X] = 0;
     car_vz[X] = 0;
     car_state[X] = ST_RUN;
     car_damage[X] = 0;
@@ -168,6 +186,8 @@ void kill_car()
     car_speed[X] = 0;
     qx = car_x[X] - 6;
     qy = car_y[X] - 8;
+    calt = car_alt[X] >> 2;
+    qy -= calt;
     add_fx();
     sfx_schedule(sfx_boom);
 }
@@ -183,17 +203,20 @@ void hurt_car(char amount)
 }
 
 // Is terrain type ttype blocking for the current car?
+// (ttype / theight at the probed point, calt = altitude of the car in pixels)
 char blocking()
 {
+    eff_ground();
+    if (ttype == T_SOLID) {
+        if (calt >= gnd + 4) return 0;  // flying over it
+        return 1;
+    }
     X = cid;
-    if (car_z[X]) return 0;             // flying over everything
-    if (ttype == T_SOLID) return 1;
-    if (car_level[X]) return 0;          // raised car: edges make it fall, never block
-    if (car_ramp[X]) {
-        if (ttype == T_FACE) return 1;
+    if (car_air[X]) {
+        if (gnd > calt) return 1;       // hit a wall in the air
         return 0;
     }
-    if (ttype == T_HIGH || ttype == T_FACE) return 1;
+    if (gnd > calt + 5) return 1;       // wall: more than one ramp step up
     return 0;
 }
 
@@ -213,7 +236,7 @@ void drop_item(char type)
             item_y[X] -= probe_dy[Y];
             item_x[X] -= probe_dx[Y];
             item_y[X] -= probe_dy[Y];
-            item_level[X] = car_level[Y = cid];
+            item_h[X] = car_gnd[Y = cid];
             item_timer[X] = 255;
             item_hide[X] = 10;         // short arming delay
             item_owner[X] = cid;
@@ -237,6 +260,7 @@ void fire_missile()
             mis_yf[X] = 0;
             mis_dir[X] = car_dir[Y];
             mis_owner[X] = cid;
+            mis_alt[X] = car_alt[Y] >> 2;
             sfx_schedule(sfx_missile);
             return;
         }
@@ -271,11 +295,12 @@ void ai_drive()
     X = cid;
     wp = car_wp[X];
     // fell off a raised section (or gave up after several tries): the marshals put it back
-    if (!car_z[X] && !car_level[X] && !car_ramp[X] && car_state[X] == ST_RUN) {
+    if (!car_air[X] && car_state[X] == ST_RUN) {
+        i = (car_alt[X] >> 2) + 6;
         Y = wp;
-        a = wpl_ptr[Y];
+        a = wph_ptr[Y];
         if (Y) Y--; else Y = nb_wp - 1;
-        if (a == 1 && wpl_ptr[Y] == 1) car_tries[X] = 4;
+        if (a > i && wph_ptr[Y] > i) car_tries[X] = 4;
     }
     if (car_tries[X] >= 4) {
         car_tries[X] = 0;
@@ -383,7 +408,7 @@ void move_car()
         car_timer[X]--;
         if (!car_timer[X]) car_state[X] = ST_RUN;
         in = 0;
-    } else if (!car_z[X]) {
+    } else if (!car_air[X]) {
         if (s > 4 || s < -4) {
             if (in & IN_LEFT) car_dir[X] = (car_dir[X] - 2) & 63;
             if (in & IN_RIGHT) car_dir[X] = (car_dir[X] + 2) & 63;
@@ -393,23 +418,18 @@ void move_car()
         use_weapon();
         X = cid;
     }
-    // ---- terrain under the car decides the top speed
-    qx = car_x[X];
-    qy = car_y[X];
-    terrain_at();
-    X = cid;
-    t2 = ttype;
+    // ---- terrain under the car (found at the end of the last move) decides the top speed
+    t2 = car_t[X];
     maxs = 100;
     if (t2 == T_GRASS) maxs = 50;
     else if (t2 == T_DIRT) maxs = 66;
-    if (car_level[X] || car_ramp[X]) maxs = 100;
     if (car_boost[X]) {
         car_boost[X]--;
         maxs = 126;
-        if (!car_z[X]) s = 126;
+        if (!car_air[X]) s = 126;
     }
-    if (!car_z[X]) {
-        if (t2 == T_BOOST && !car_level[X]) {
+    if (!car_air[X]) {
+        if (t2 == T_BOOST) {
             car_boost[X] = 20;
         }
         if (in & (IN_UP | IN_GAS2)) {
@@ -454,6 +474,8 @@ void move_car()
     // ---- collisions with the scenery: probe the new centre and a point ahead
     qx = nx;
     qy = ny;
+    calt = car_gnd[X];                  // on the ground: compare with the true ground height
+    if (car_air[X]) calt = car_alt[X] >> 2;
     terrain_at();
     i = blocking();
     if (!i) {
@@ -482,92 +504,82 @@ void move_car()
     qx = nx;
     qy = ny;
     terrain_at();
+    eff_ground();
     X = cid;
     t2 = ttype;
-    car_hidden[X] = 0;
-    if (car_z[X]) {
+    car_t[X] = t2;
+    car_hidden[X] = hid;
+    lvl = car_gnd[X];
+    car_gnd[X] = gnd;
+    i = gnd << 2;
+    if (car_air[X]) {
         // flying (jump or falling off an edge)
         car_vz[X] -= 2;
-        i = car_z[X] + car_vz[X];
-        if (car_vz[X] < 0 && i > car_z[X]) i = 0;   // went below the ground
-        car_z[X] = i;
-        if (!i) {
-            // landing
-            sfx_schedule(sfx_land);
-            X = cid;
-            if (t2 == T_WATER || t2 == T_PIT) {
-                car_state[X] = ST_SINK;
-                car_timer[X] = 30;
-                qx = car_x[X] - 6;
-                qy = car_y[X] - 8;
-                add_fx();
-                sfx_schedule(sfx_splash);
-                return;
-            }
-            if (t2 == T_HIGH || t2 == T_BRIDGE) {
-                car_level[X] = 1;
-            } else if (t2 == T_RAMP) {
-                car_ramp[X] = 1;
-            } else {
-                car_level[X] = 0;
-                if (t2 == T_FACE || t2 == T_SOLID) {
-                    // landed at the foot of a wall: push it out, towards the south
-                    i = car_y[X];
-                    i = 9 - (i & 7);
-                    car_y[X] += i;
-                    hurt_car(1);
-                    X = cid;
-                }
-            }
-        }
-        return;
-    }
-    if (t2 == T_RAMP) {
-        car_ramp[X] = 1;
-        car_level[X] = 0;
-    } else if (car_ramp[X]) {
-        car_ramp[X] = 0;
-        if (t2 == T_HIGH || t2 == T_BRIDGE) car_level[X] = 1;
-        else car_level[X] = 0;
-    } else if (car_level[X]) {
-        if (t2 != T_HIGH && t2 != T_BRIDGE && t2 != T_FINISH) {
-            // drove off the edge of the raised road: fall down
-            car_level[X] = 0;
-            car_z[X] = 32;
-            car_vz[X] = 0;
+        d = car_alt[X] + car_vz[X];
+        if (car_vz[X] < 0 && d > car_alt[X]) d = 0;   // below zero
+        if (d > i) {
+            car_alt[X] = d;
             return;
         }
-    } else {
+        // landing
+        car_alt[X] = i;
+        car_air[X] = 0;
+        car_vz[X] = 0;
+        sfx_schedule(sfx_land);
+        X = cid;
         if (t2 == T_WATER || t2 == T_PIT) {
             car_state[X] = ST_SINK;
             car_timer[X] = 30;
-            car_speed[X] = 0;
             qx = car_x[X] - 6;
             qy = car_y[X] - 8;
+            calt = car_alt[X] >> 2;
+            qy -= calt;
             add_fx();
             sfx_schedule(sfx_splash);
-            return;
         }
-        if (t2 == T_KICKER) {
-            s = car_speed[X];
-            if (s >= 8) {
-                // the kicker always clears its hazard gap
-                if (s < 72) {
-                    s = 72;
-                    car_speed[X] = 72;
-                }
-                car_vz[X] = s >> 3;
-                car_z[X] = 1;
-                sfx_schedule(sfx_jump);
-                X = cid;
-            }
-        }
-        if (t2 == T_BRIDGE || t2 == T_UNDER) car_hidden[X] = 1;
+        return;
     }
-    X = cid;
-    car_sx[X] = car_x[X];
-    car_sy[X] = car_y[X];
-    car_slevel[X] = car_level[X];
+    if (gnd + 4 < lvl) {
+        // drove off an edge: fall down
+        car_air[X] = 1;
+        car_vz[X] = 0;
+        return;
+    }
+    // follow the ramps (smoothly: the collision map has 4 pixel steps)
+    d = car_alt[X];
+    if (d < i) {
+        d += 8;
+        if (d > i) d = i;
+    } else if (d > i) {
+        d -= 8;
+        if (d < i) d = i;
+    }
+    car_alt[X] = d;
+    if (t2 == T_WATER || t2 == T_PIT) {
+        car_state[X] = ST_SINK;
+        car_timer[X] = 30;
+        car_speed[X] = 0;
+        qx = car_x[X] - 6;
+        qy = car_y[X] - 8;
+        calt = car_alt[X] >> 2;
+        qy -= calt;
+        add_fx();
+        sfx_schedule(sfx_splash);
+        return;
+    }
+    if (t2 == T_KICKER) {
+        s = car_speed[X];
+        if (s >= 8) {
+            // the kicker always clears its hazard gap
+            if (s < 90) {
+                s = 90;
+                car_speed[X] = 90;
+            }
+            car_vz[X] = s >> 3;
+            car_air[X] = 1;
+            sfx_schedule(sfx_jump);
+        }
+    }
 }
 
 // Waypoints, laps and ranking -------------------------------------------------------------------
@@ -662,8 +674,9 @@ void update_items()
         }
         for (c = 0; c != NCARS; c++) {
             Y = c;
-            if (car_z[Y] || car_state[Y] != ST_RUN) continue;
-            if (car_level[Y] != item_level[X]) continue;
+            if (car_air[Y] || car_state[Y] != ST_RUN) continue;
+            dx = car_gnd[Y] - item_h[X];
+            if (dx < -3 || dx > 3) continue;
             s = car_x[Y] - item_x[X];
             if (s >> 8) continue;
             dx = s;
@@ -689,7 +702,7 @@ void update_items()
                 sfx_schedule(sfx_boom);
                 Y = c;
                 car_vz[Y] = 6;
-                car_z[Y] = 1;
+                car_air[Y] = 1;
                 car_speed[Y] = car_speed[Y] >> 1;
                 hurt_car(3);
             } else {
@@ -752,9 +765,11 @@ void update_missiles()
         }
         qx = mis_x[X];
         qy = mis_y[X];
+        calt = mis_alt[X];
         terrain_at();
+        eff_ground();
         X = i;
-        if (ttype == T_SOLID || ttype == T_FACE) {
+        if (gnd > calt + 5 || (ttype == T_SOLID && gnd + 4 > calt)) {
             mis_life[X] = 0;
             qx = mis_x[X] - 6;
             qy = mis_y[X] - 8;
@@ -767,6 +782,8 @@ void update_missiles()
             if (c == mis_owner[X]) continue;
             Y = c;
             if (car_state[Y] != ST_RUN) continue;
+            dx = (car_alt[Y] >> 2) - mis_alt[X];
+            if (dx < -7 || dx > 7) continue;
             s = car_x[Y] - mis_x[X];
             if (s >> 8 && s >> 8 != 0xff) continue;
             dx = s;
@@ -799,11 +816,12 @@ void car_bumps()
     short s;
     for (i = 0; i != NCARS - 1; i++) {
         X = i;
-        if (car_state[X] == ST_DEAD || car_state[X] == ST_SINK || car_z[X]) continue;
+        if (car_state[X] == ST_DEAD || car_state[X] == ST_SINK || car_air[X]) continue;
         for (j = i + 1; j != NCARS; j++) {
             Y = j;
-            if (car_state[Y] == ST_DEAD || car_state[Y] == ST_SINK || car_z[Y]) continue;
-            if (car_level[Y] != car_level[X]) continue;
+            if (car_state[Y] == ST_DEAD || car_state[Y] == ST_SINK || car_air[Y]) continue;
+            dx = car_gnd[Y] - car_gnd[X];
+            if (dx < -5 || dx > 5) continue;
             s = car_x[Y] - car_x[X];
             if (s >> 8 && s >> 8 != 0xff) continue;
             dx = s;
